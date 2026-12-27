@@ -1,251 +1,217 @@
-// Windsock physics + geometry.
-// The sock is a chain of points. The first two are held by the rigid hoop on a
-// swivel; the rest swing under gravity, wind drag and flutter. Each of the 5
-// stripes "inflates" at 3 knots of wind, like a real airport windsock, which
-// makes that part of the chain stiff and the fabric round.
+// The windsock itself: how it moves, and its shape.
+//
+// The sock is a string of short pieces, each pointing in some direction. The
+// wind fills it stripe by stripe (3 knots each). A filled piece is pushed out
+// level, an empty one hangs down. Each piece is on a spring, tied to its
+// neighbors, so gusts snap down the sock and it sways as it settles.
 
-import * as THREE from '../vendor/three.module.min.js';
+import { BufferAttribute, BufferGeometry, DynamicDrawUsage, Vector3 } from '../vendor/three.min.js';
 
 export const STRIPES = 5;
-const UP = new THREE.Vector3(0, 1, 0);
-const _dir = new THREE.Vector3();
-const _side = new THREE.Vector3();
-const _a = new THREE.Vector3();
-const _t = new THREE.Vector3();
-const _n = new THREE.Vector3();
-const _b = new THREE.Vector3();
+export const KNOTS_PER_STRIPE = 3;
 
-const wrapPi = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+const N = 44; // pieces along the sock
+const M = 40; // points around it
+const TAU = Math.PI * 2;
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const smooth = (x) => {
+  const t = clamp(x, 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 
 export class Windsock {
-  constructor(opt = {}) {
-    this.poleHeight = opt.poleHeight ?? 6;
-    this.length = opt.length ?? 3.6;
-    this.r0 = opt.mouthRadius ?? 0.42;
-    this.r1 = opt.tailRadius ?? 0.19;
-    this.N = opt.segments ?? 36;
-    this.radial = opt.radial ?? 28;
-    this.arm = this.r0 + 0.2; // pole axis -> hoop center
-    this.segLen = this.length / this.N;
-    this.pivot = new THREE.Vector3(0, this.poleHeight, 0);
-    this.yaw = opt.yaw ?? 0; // bearing the sock points toward (radians, 0 = north)
-    this.yawVel = 0;
-    this.speedKn = 0; // smoothed, drives inflation
-    this.time = 0;
-    this.wrinkle = 0; // extra fine ripples (realistic style)
+  height = 5.2; // of the pole
+  length = 3.6;
+  mouth = 0.46; // radius
+  tail = 0.2;
+  arm = 0.62; // pole to the mouth
+  cage = 2; // pieces held rigid by the frame
+  rows = N;
 
-    this.p = [];
-    this.q = [];
-    const dir = this.dir(_dir);
-    const p0 = this.pivot.clone().addScaledVector(dir, this.arm);
-    for (let i = 0; i <= this.N; i++) {
-      const v = p0.clone();
-      if (i <= 1) v.addScaledVector(dir, i * this.segLen);
-      else {
-        v.addScaledVector(dir, this.segLen);
-        v.y -= (i - 1) * this.segLen;
-      }
-      this.p.push(v);
-      this.q.push(v.clone());
-    }
-    this.fill = new Float32Array(this.N + 1);
-    this._buildGeometry();
+  yaw = 0; // compass direction the sock points, radians
+  spin = 0;
+  air = 0; // knots of wind the fabric has caught up with
+  time = 0;
+
+  constructor() {
+    this.piece = this.length / N;
+    this.fill = new Float32Array(N + 1);
+    this.dir = Array.from({ length: N }, () => new Vector3(0, -1, 0));
+    this.vel = Array.from({ length: N }, () => new Vector3());
+    this.at = Array.from({ length: N + 1 }, () => new Vector3());
+    this.#build();
   }
 
-  dir(out) {
+  boom(out = new Vector3()) {
     return out.set(Math.sin(this.yaw), 0, -Math.cos(this.yaw));
   }
 
-  centroid(out) {
-    out.set(0, 0, 0);
-    for (const v of this.p) out.add(v);
-    return out.multiplyScalar(1 / this.p.length);
+  /** Jump straight to the settled pose for this wind. */
+  settle(knots, from) {
+    this.yaw = ((from + 180) * Math.PI) / 180;
+    this.spin = 0;
+    this.air = knots;
+    for (let i = 0; i < 240; i++) this.step(1 / 60, knots, from);
   }
 
-  _buildGeometry() {
-    const rows = this.N + 1;
-    const cols = this.radial + 1;
-    const pos = new Float32Array(rows * cols * 3);
-    const uv = new Float32Array(rows * cols * 2);
-    const idx = [];
-    for (let i = 0; i < rows; i++) {
-      for (let j = 0; j < cols; j++) {
-        const k = i * cols + j;
-        uv[k * 2] = j / this.radial;
-        uv[k * 2 + 1] = i / this.N;
-      }
-    }
-    for (let i = 0; i < this.N; i++) {
-      for (let j = 0; j < this.radial; j++) {
-        const a = i * cols + j;
-        const b = a + 1;
-        const c = a + cols;
-        const d = c + 1;
-        idx.push(a, c, b, b, c, d); // outward-facing winding
-      }
-    }
-    const g = new THREE.BufferGeometry();
-    const posAttr = new THREE.BufferAttribute(pos, 3);
-    posAttr.setUsage(THREE.DynamicDrawUsage);
-    g.setAttribute('position', posAttr);
-    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
-    g.setIndex(idx);
-    this.geometry = g;
-    this._updateGeometry();
-  }
-
-  // wind: world vector in m/s (x = east, z = south). speedKn: instantaneous speed.
-  step(dt, wind, speedKn) {
-    if (!(dt > 0)) return;
+  step(dt, knots, from) {
+    if (dt <= 0) return;
     this.time += dt;
-    const tau = speedKn > this.speedKn ? 0.35 : 1.5; // inflate fast, deflate slowly
-    this.speedKn += (speedKn - this.speedKn) * (1 - Math.exp(-dt / tau));
+    const V = knots;
 
-    for (let i = 0; i <= this.N; i++) {
-      const x = (i / this.N) * STRIPES;
-      let f = Math.min(1, Math.max(0, this.speedKn / 3 - x + 0.5)) * Math.min(1, this.speedKn / 1.5);
-      this.fill[i] = f * f * (3 - 2 * f);
-    }
+    // Swivel: turns like a weather vane, and stays put when the air is still.
+    const push = Math.min(30, 0.10 * V * V);
+    this.spin += push * Math.sin(wrap(((from + 180) * Math.PI) / 180 - this.yaw)) * dt;
+    this.spin *= Math.exp(-(1.4 + 0.16 * V) * dt);
+    this.yaw = wrap(this.yaw + this.spin * dt);
 
-    // Swivel acts like a weather vane: torque grows with wind speed squared.
-    const ws = Math.hypot(wind.x, wind.z);
-    if (ws > 0.05) {
-      const target = Math.atan2(wind.x, -wind.z);
-      const diff = wrapPi(target - this.yaw);
-      this.yawVel += (0.5 * ws * ws * Math.sin(diff) + 0.4 * diff) * dt;
-    }
-    this.yawVel *= Math.exp(-(1.0 + 0.6 * ws) * dt);
-    this.yaw = wrapPi(this.yaw + this.yawVel * dt);
-
-    const sub = Math.max(1, Math.ceil(dt * 120));
-    const h = dt / sub;
-    for (let s = 0; s < sub; s++) this._integrate(h, wind, ws);
-    this._updateGeometry();
-  }
-
-  _integrate(h, wind, ws) {
-    const { N, p, q, segLen } = this;
-    const dir = this.dir(_dir);
-    _side.set(-dir.z, 0, dir.x);
-
-    p[0].copy(this.pivot).addScaledVector(dir, this.arm);
-    q[0].copy(p[0]);
-    p[1].copy(p[0]).addScaledVector(dir, segLen);
-    q[1].copy(p[1]);
-
-    const t = this.time;
-    const drag = 1.5;
-    const freq = 3 + ws * 0.9;
-    const h2 = h * h;
-    for (let i = 2; i <= N; i++) {
-      const pi = p[i];
-      const qi = q[i];
-      const vx = (pi.x - qi.x) / h;
-      const vy = (pi.y - qi.y) / h;
-      const vz = (pi.z - qi.z) / h;
-      // an inflated tube catches far more air, and the pressure inside carries its weight
-      const f = this.fill[i];
-      const dr = drag * (1 + 1.6 * f);
-      let ax = dr * (wind.x - vx);
-      let ay = -9.81 * (1 - 0.55 * f) - dr * vy;
-      let az = dr * (wind.z - vz);
-      // flutter: strongest on limp fabric and toward the tail
-      const fl = ws * 1.6 * (1 - 0.7 * f) * (0.3 + i / N);
-      const ph = t * freq - i * 0.55;
-      const s1 = Math.sin(ph) * fl;
-      ax += _side.x * s1;
-      az += _side.z * s1;
-      ay += Math.sin(ph * 1.3 + 1.7) * fl * 0.6;
-      const nx = pi.x + (pi.x - qi.x) * 0.99 + ax * h2;
-      const ny = pi.y + (pi.y - qi.y) * 0.99 + ay * h2;
-      const nz = pi.z + (pi.z - qi.z) * 0.99 + az * h2;
-      qi.copy(pi);
-      pi.set(nx, ny, nz);
-    }
-
-    // Position-based constraints. Points 0 and 1 are held by the hoop.
-    const w = (i) => (i < 2 ? 0 : 1);
-    const ITER = 10;
-    for (let it = 0; it < ITER; it++) {
-      for (let i = 0; i < N; i++) this._dist(i, i + 1, segLen, 1, w(i), w(i + 1));
-      // inflated fabric holds its shape: keep points two apart at full spacing
-      for (let i = 2; i <= N; i++) {
-        const f = this.fill[i];
-        if (f > 0.01) this._dist(i - 2, i, segLen * 2, 1 - Math.pow(1 - f * 0.9, 1 / ITER), w(i - 2), w(i));
-      }
-    }
-    for (let i = 2; i <= N; i++) {
-      const pi = p[i];
-      // don't pass through the pole or the ground
-      const r = Math.hypot(pi.x, pi.z);
-      if (pi.y < this.poleHeight + 0.2 && r < 0.14) {
-        const k = 0.14 / (r || 1e-6);
-        pi.x *= k;
-        pi.z *= k;
-      }
-      if (pi.y < 0.05) pi.y = 0.05;
-    }
-  }
-
-  _dist(a, b, rest, k, wa, wb) {
-    const wsum = wa + wb;
-    if (wsum === 0) return;
-    const pa = this.p[a];
-    const pb = this.p[b];
-    _a.subVectors(pb, pa);
-    const len = _a.length() || 1e-6;
-    const c = ((len - rest) / len) * k / wsum;
-    pa.addScaledVector(_a, c * wa);
-    pb.addScaledVector(_a, -c * wb);
-  }
-
-  _updateGeometry() {
-    const { N, radial, p } = this;
-    const cols = radial + 1;
-    const pos = this.geometry.attributes.position.array;
-    const t = this.time;
-    const w = 4 + this.speedKn * 0.5;
-    const calm = Math.min(1, this.speedKn / 6 + 0.25);
-
+    // Fabric fills fast and empties slowly.
+    this.air += (V - this.air) * (1 - Math.exp(-dt / (V > this.air ? 0.28 : 1.1)));
     for (let i = 0; i <= N; i++) {
-      if (i === 0) _t.subVectors(p[1], p[0]);
-      else if (i === N) _t.subVectors(p[N], p[N - 1]);
-      else _t.subVectors(p[i + 1], p[i - 1]);
-      _t.normalize();
-      if (i === 0) {
-        _n.copy(UP).addScaledVector(_t, -_t.dot(UP));
-        if (_n.lengthSq() < 1e-6) _n.set(1, 0, 0);
-      } else {
-        _n.addScaledVector(_t, -_t.dot(_n)); // parallel transport
+      const stripe = (i / N) * STRIPES;
+      this.fill[i] = smooth((this.air / KNOTS_PER_STRIPE - stripe + 0.75) / 1.25) * smooth(this.air / 2);
+    }
+
+    const steps = Math.ceil(dt / 0.009);
+    for (let s = 0; s < steps; s++) this.#swing(dt / steps, V, from, (s + 1) / steps);
+    this.#shape();
+  }
+
+  #boomDir = new Vector3();
+  #windDir = new Vector3();
+  #want = new Vector3();
+  #acc = Array.from({ length: N }, () => new Vector3());
+
+  #swing(h, V, from) {
+    const { dir, vel, fill } = this;
+    const acc = this.#acc;
+    const boom = this.boom(this.#boomDir);
+    const to = ((from + 180) * Math.PI) / 180;
+    const steer = smooth(V / 4);
+    const wind = this.#windDir.set(Math.sin(to), 0, -Math.cos(to)).lerp(boom, 1 - steer * 0.8).normalize();
+    const sag = 0.05 + 0.2 * Math.exp(-this.air / 7);
+    const t = this.time;
+    const lively = smooth(V / 5);
+    const rate = 4 + V * 0.42;
+
+    for (let i = 0; i < N; i++) {
+      if (i < this.cage) {
+        dir[i].copy(boom);
+        vel[i].set(0, 0, 0);
+        continue;
       }
-      _n.normalize();
-      _b.crossVectors(_t, _n);
+      const s = i / N;
+      const f = fill[i];
+      // hanging fabric still trails a little downwind
+      const angle = f * -sag + (1 - f) * -(1.5 - 0.5 * smooth(this.air / 9));
+      const want = this.#want.copy(boom).lerp(wind, s).normalize().multiplyScalar(Math.cos(angle));
+      want.y = Math.sin(angle);
 
-      const r = this.r0 + (this.r1 - this.r0) * (i / N);
-      const infl = i <= 1 ? 1 : Math.max(this.fill[i], 1 - (i - 1) / 3);
-      const rad = r * (0.72 + 0.28 * infl);
-      const flat = 0.42 + 0.58 * infl;
-      const amp = i === 0 ? 0 : (0.02 + 0.06 * (1 - infl)) * calm * (0.4 + i / N);
-      const wr = i === 0 ? 0 : this.wrinkle * 0.025 * calm;
-      const c = p[i];
+      const k = 14 + f * (30 + V * 5);
+      const damp = 2 * (0.24 + 0.1 * f) * Math.sqrt(k);
+      const before = dir[i - 1];
+      const after = dir[Math.min(N - 1, i + 1)];
+      const d = dir[i];
+      const v = vel[i];
+      const tie = 190;
+      const wave = t * rate - s * 9;
+      const amp = (0.6 + 26 * lively * (1.25 - 0.75 * f) + V * 0.35) * (0.12 + s * s);
+      const side = amp * (Math.sin(wave) + 0.5 * Math.sin(wave * 1.71 + 2));
+      const lift = amp * 0.6 * (Math.sin(wave * 0.83 + 1) + 0.6 * Math.sin(wave * 2.1));
+      acc[i].set(
+        k * (want.x - d.x) + tie * (before.x - 2 * d.x + after.x) - damp * v.x - boom.z * side,
+        k * (want.y - d.y) + tie * (before.y - 2 * d.y + after.y) - damp * v.y + lift,
+        k * (want.z - d.z) + tie * (before.z - 2 * d.z + after.z) - damp * v.z + boom.x * side,
+      );
+    }
+    for (let i = this.cage; i < N; i++) {
+      vel[i].addScaledVector(acc[i], h);
+      dir[i].addScaledVector(vel[i], h).normalize();
+    }
+  }
 
-      for (let j = 0; j <= radial; j++) {
-        const th = (j / radial) * Math.PI * 2;
-        const rr =
-          rad *
-          (1 +
-            amp * Math.sin(3 * th + w * t - i * 0.9) +
-            amp * 0.6 * Math.sin(5 * th - w * 1.3 * t + i * 1.7) +
-            wr * Math.sin(11 * th + i * 2.3 - t * w * 0.7));
-        const cx = Math.cos(th) * rr;
-        const cy = Math.sin(th) * rr * flat;
-        const k = (i * cols + j) * 3;
-        pos[k] = c.x + _b.x * cx + _n.x * cy;
-        pos[k + 1] = c.y + _b.y * cx + _n.y * cy;
-        pos[k + 2] = c.z + _b.z * cx + _n.z * cy;
+  #build() {
+    const cols = M + 1;
+    const g = (this.geometry = new BufferGeometry());
+    this.pos = new Float32Array((N + 1) * cols * 3);
+    const uv = new Float32Array((N + 1) * cols * 2);
+    const index = [];
+    for (let i = 0; i <= N; i++) {
+      for (let j = 0; j <= M; j++) {
+        const k = (i * cols + j) * 2;
+        uv[k] = j / M;
+        uv[k + 1] = i / N;
+        if (i < N && j < M) {
+          const a = i * cols + j;
+          index.push(a, a + cols, a + 1, a + 1, a + cols, a + cols + 1);
+        }
       }
     }
-    this.geometry.attributes.position.needsUpdate = true;
-    this.geometry.computeVertexNormals();
+    g.setAttribute('position', new BufferAttribute(this.pos, 3).setUsage(DynamicDrawUsage));
+    g.setAttribute('uv', new BufferAttribute(uv, 2));
+    g.setIndex(index);
+    this.#shape();
+  }
+
+  #t = new Vector3();
+  #n = new Vector3();
+  #b = new Vector3();
+
+  #shape() {
+    const { at, dir, pos } = this;
+    const boom = this.boom(this.#boomDir);
+    at[0].set(0, this.height, 0).addScaledVector(boom, this.arm);
+    for (let i = 0; i < N; i++) at[i + 1].copy(at[i]).addScaledVector(dir[i], this.piece);
+
+    const [t, n, b] = [this.#t, this.#n, this.#b];
+    const time = this.time;
+    const rate = 5 + this.air * 0.55;
+    const busy = 0.25 + 0.75 * smooth(this.air / 6);
+    for (let i = 0; i <= N; i++) {
+      const s = i / N;
+      t.copy(dir[Math.max(0, i - 1)]).add(dir[Math.min(N - 1, i)]).normalize();
+      if (i === 0) n.set(0, 1, 0);
+      n.addScaledVector(t, -n.dot(t)).normalize();
+      b.crossVectors(t, n);
+
+      // Near the frame the fabric is held open whatever the wind does.
+      const held = smooth(1 - (i - this.cage) / 9);
+      const full = Math.max(this.fill[i], held);
+      const limp = 1 - full;
+      const r = this.mouth + (this.tail - this.mouth) * s;
+      const thin = 0.4 + 0.6 * full; // an empty tube flattens but keeps its girth
+      const wide = Math.sqrt(2 - thin * thin);
+      const free = smooth((i - this.cage) / 8);
+      const pleat = 0.2 * limp * free;
+      const flap = (0.018 + Math.min(0.05, this.air * 0.0022)) * (0.3 + 1.6 * s * s) * busy * free;
+      const loose = 0.075 * busy * limp * free;
+
+      for (let j = 0; j <= M; j++) {
+        const a = ((j % M) / M) * TAU;
+        const wave =
+          1 +
+          pleat * Math.sin(5 * a + 1.2 + s * 2.6 + 0.35 * Math.sin(time * 0.9)) +
+          flap * Math.sin(3 * a - time * rate * 1.6 + s * 21) +
+          flap * 0.7 * Math.sin(2 * a + time * rate * 1.15 - s * 15) +
+          loose * Math.sin(4 * a - time * rate * 0.8 + s * 13);
+        const x = Math.cos(a) * r * wide * wave;
+        const y = Math.sin(a) * r * thin * wave;
+        const k = (i * (M + 1) + j) * 3;
+        pos[k] = at[i].x + b.x * x + n.x * y;
+        pos[k + 1] = at[i].y + b.y * x + n.y * y;
+        pos[k + 2] = at[i].z + b.z * x + n.z * y;
+      }
+    }
+    const g = this.geometry;
+    g.attributes.position.needsUpdate = true;
+    g.computeVertexNormals();
+    // the first and last column are the same line of fabric
+    const nor = g.attributes.normal.array;
+    for (let i = 0; i <= N; i++) {
+      const p = i * (M + 1) * 3;
+      const q = p + M * 3;
+      for (let k = 0; k < 3; k++) nor[p + k] = nor[q + k] = (nor[p + k] + nor[q + k]) / 2;
+    }
   }
 }

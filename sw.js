@@ -1,52 +1,36 @@
-// Offline support: the app itself is cached; weather always comes from the network.
-const CACHE = 'windsock-v1';
+// Lets the app open without a connection. Weather is never stored here.
+// Bump VERSION whenever a file changes, so phones pick up the new copy.
+const VERSION = 'windsock-v2.0';
 const FILES = [
-  './',
-  'index.html',
-  'css/style.css',
-  'manifest.webmanifest',
-  'js/main.js',
-  'js/scene.js',
-  'js/sock.js',
-  'js/sky.js',
-  'js/wind.js',
-  'js/weather.js',
-  'js/solar.js',
-  'js/sensors.js',
-  'js/ui.js',
-  'js/haptics.js',
-  'js/wakelock.js',
-  'js/settings.js',
-  'js/palettes.js',
-  'vendor/three.module.min.js',
-  'icons/icon-192.png',
-  'icons/icon-512.png',
-  'icons/apple-touch-icon.png',
+  './', 'index.html', 'manifest.webmanifest', 'css/app.css',
+  'js/main.js', 'js/world.js', 'js/sock.js', 'js/airfield.js', 'js/look.js', 'js/shaders.js',
+  'js/wind.js', 'js/weather.js', 'js/sun.js', 'js/compass.js', 'js/haptics.js', 'js/settings.js', 'js/ui.js',
+  'vendor/three.min.js', 'vendor/declination.js',
+  'fonts/b612-latin-400-normal.woff2', 'fonts/b612-latin-700-normal.woff2',
+  'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
-});
-
-self.addEventListener('activate', (e) => {
   e.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim())
+    caches.open(VERSION)
+      .then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' }))))
+      .then(() => self.skipWaiting()),
   );
 });
 
-// Network first for app files so updates show up, cache as a fallback offline.
+self.addEventListener('activate', (e) => {
+  // Other apps on this github.io address have caches too. Only clear our own.
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('windsock-') && k !== VERSION).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  );
+});
+
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
-  if (e.request.method !== 'GET' || url.origin !== location.origin) return;
+  if (e.request.method !== 'GET' || !url.href.startsWith(self.registration.scope)) return;
   e.respondWith(
-    fetch(e.request)
-      .then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(e.request, copy));
-        return res;
-      })
-      .catch(() => caches.match(e.request, { ignoreSearch: true }))
+    caches.open(VERSION).then((c) => c.match(e.request, { ignoreSearch: true })).then((hit) => hit ?? fetch(e.request)),
   );
 });

@@ -2,66 +2,67 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <title>Windsock</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="description" content="A 3D windsock showing the live wind where you are, turned to match the way your phone faces.">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Windsock">
-  <meta name="theme-color" content="#000000">
-  <meta name="description" content="A live 3D windsock driven by the wind where you are, turned to match the way your phone faces.">
+  <meta name="theme-color" content="#2f79d3">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
-  <title>Windsock</title>
-  <link rel="stylesheet" href="css/style.css">
+  <link rel="preload" href="fonts/b612-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="css/app.css">
 </head>
-<body class="pre-start">
-  <canvas id="view" aria-label="Animated windsock"></canvas>
+<body class="waiting">
+  <canvas id="view" role="img" aria-label="A windsock moving in the wind"></canvas>
+  <div id="touch"></div>
+  <svg id="marks" aria-hidden="true"></svg>
 
-  <section id="panel" class="panel" data-mode="full" aria-live="polite">
-    <div class="p-main">
-      <div class="readout">
-        <div class="speed"><span id="speed">--</span><span id="speed-unit" class="unit">mph</span></div>
-        <div id="dir-line" class="line">Waiting for wind…</div>
-        <div id="gust-line" class="line dim"></div>
-      </div>
-      <svg id="compass" viewBox="-52 -52 104 104" aria-hidden="true"></svg>
+  <div id="top">
+    <div id="notice" role="status" hidden>
+      <strong id="notice-title"></strong>
+      <span id="notice-text"></span>
+      <button id="notice-action" type="button" hidden></button>
     </div>
-    <div class="p-extra">
-      <div class="cell"><span class="k">Temp</span><span id="temp" class="v">--</span></div>
-      <div class="cell"><span class="k">Sky</span><span id="cond" class="v">--</span></div>
-      <div class="cell"><span class="k">Facing</span><span id="facing" class="v">--</span></div>
-      <div class="cell"><span class="k">Wind</span><span id="relative" class="v">--</span></div>
-    </div>
-    <div id="updated" class="foot">--</div>
-  </section>
+    <button id="open-settings" type="button" aria-label="Settings">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h9M18 7h3M3 17h3M12 17h9"/><circle cx="15" cy="7" r="2.6"/><circle cx="9" cy="17" r="2.6"/></svg>
+    </button>
+  </div>
 
-  <button id="settings-btn" class="fab" aria-label="Settings">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+  <button id="panel" type="button" aria-label="Wind details. Tap to change size.">
+    <svg id="ring" viewBox="-60 -60 120 120" aria-hidden="true"></svg>
+    <span class="wind">
+      <span class="speed"><b id="speed"></b> <span id="unit"></span></span>
+      <span id="gust"></span>
+      <span id="from"></span>
+    </span>
+    <span class="rest">
+      <span id="relative"></span>
+      <span id="facing"></span>
+      <span id="sky"></span>
+      <span id="age"></span>
+    </span>
   </button>
 
-  <div id="toast" class="toast" role="status"></div>
+  <section id="start" aria-labelledby="start-title">
+    <h1 id="start-title">Windsock</h1>
+    <p>See the wind where you are. Turn your phone and the view turns with you.</p>
+    <button id="go" type="button">Start</button>
+    <p class="small" id="start-note">Your iPhone will ask for motion access and your location. Allow both.</p>
+  </section>
 
-  <div id="start" class="start">
-    <div class="start-card">
-      <h1>Windsock</h1>
-      <p>The live wind where you are, turned to match the way your phone faces.</p>
-      <button id="start-btn" class="primary">Start</button>
-      <p class="fine">Asks for your location and motion sensors.</p>
-    </div>
-  </div>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <header>
+      <h2 id="settings-title">Settings</h2>
+      <button id="close-settings" type="button">Done</button>
+    </header>
+    <form id="options"></form>
+  </dialog>
 
-  <div id="sheet" class="sheet" hidden>
-    <div class="sheet-backdrop" data-close></div>
-    <div class="sheet-card" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
-      <header>
-        <h2 id="sheet-title">Settings</h2>
-        <button class="done" data-close>Done</button>
-      </header>
-      <div id="sheet-body" class="sheet-body"></div>
-    </div>
-  </div>
-
+  <noscript>Windsock needs JavaScript turned on.</noscript>
   <script type="module" src="js/main.js"></script>
 </body>
 </html>

@@ -1,92 +1,99 @@
-// Turns the reported wind (mean speed, gust speed, direction) into a live,
-// moving wind: gentle turbulence plus gust events that build and fade.
+// Turns the reported wind (steady speed, gust speed, direction) into a moving
+// wind: slow drift, small turbulence, and gusts that build, hold and fade.
 
-const smoothNoise = (t, seed) =>
-  (Math.sin(t * 0.73 + seed) * 0.5 +
-    Math.sin(t * 1.37 + seed * 2.1) * 0.3 +
-    Math.sin(t * 2.91 + seed * 3.7) * 0.2);
+export const norm = (d) => ((d % 360) + 360) % 360;
+/** Signed smallest turn from b to a, -180..180. */
+export const angleDiff = (a, b) => norm(a - b + 180) - 180;
 
 const rand = (a, b) => a + Math.random() * (b - a);
+const ease = (x) => x * x * (3 - 2 * x);
+const drift = (t, s) =>
+  0.5 * Math.sin(t * 0.71 + s) + 0.3 * Math.sin(t * 1.63 + s * 2.3) + 0.2 * Math.sin(t * 3.1 + s * 4.1);
 
 export class WindSim {
   constructor() {
+    this.t = Math.random() * 100;
     this.mean = 0;
     this.gust = 0;
-    this.from = 270;
-    this.target = null;
-    this.t = Math.random() * 100;
-    this.env = 0; // gust envelope 0..1
-    this.phase = 'idle';
-    this.phaseT = 0;
+    this.from = 0;
+    this.target = { speed: 0, gust: 0, from: 0 };
+    this.phase = 'lull';
+    this.clock = 0;
+    this.lull = rand(2, 5);
+    this.level = 0; // 0..1 through a gust
     this.peak = 0;
-    this.nextGust = rand(4, 9);
     this.veer = 0;
-    this.onGust = null;
+    this.speed = 0;
+    this.dir = 0;
+    this.onGust = null; // (strength 0..1, build time in seconds)
   }
 
-  setData({ speedKn, gustKn, fromDeg }, immediate = false) {
-    this.target = { speedKn, gustKn: Math.max(gustKn ?? speedKn, speedKn), fromDeg };
-    if (immediate) {
-      this.mean = speedKn;
-      this.gust = this.target.gustKn;
-      this.from = fromDeg;
+  /** speeds in knots, from in degrees true */
+  set({ speed, gust, from }, now = false) {
+    this.target = { speed, gust: Math.max(gust ?? speed, speed), from };
+    if (now) {
+      this.mean = speed;
+      this.gust = this.target.gust;
+      this.from = from;
     }
+  }
+
+  /** Start a gust right away (used when testing). */
+  puff() {
+    this.phase = 'lull';
+    this.lull = 0;
+    this.clock = 1;
   }
 
   update(dt) {
     this.t += dt;
-    if (this.target) {
-      const k = 1 - Math.exp(-dt / 3);
-      this.mean += (this.target.speedKn - this.mean) * k;
-      this.gust += (this.target.gustKn - this.gust) * k;
-      const d = ((this.target.fromDeg - this.from + 540) % 360) - 180;
-      this.from = (this.from + d * k + 360) % 360;
-    }
+    const k = 1 - Math.exp(-dt / 2.5);
+    this.mean += (this.target.speed - this.mean) * k;
+    this.gust += (this.target.gust - this.gust) * k;
+    this.from = norm(this.from + angleDiff(this.target.from, this.from) * k);
 
-    const extra = Math.max(0, this.gust - this.mean);
-    this._gusts(dt, extra);
+    const spread = Math.max(0, this.gust - this.mean);
+    this.#gustCycle(dt, spread);
 
-    const turb = 0.1 + Math.min(0.1, extra / 60);
-    const speed = Math.max(
-      0,
-      this.mean * (1 + turb * smoothNoise(this.t, 1.3)) + this.env * this.peak
-    );
-    const wobble = (5 + Math.min(10, extra)) * smoothNoise(this.t * 0.6, 7.1);
-    const fromDeg = (this.from + wobble + this.env * this.veer + 360) % 360;
-    return { speedKn: speed, fromDeg, meanKn: this.mean, gustKn: this.gust, meanFrom: this.from };
+    // Between gusts the wind sits a little under the reported average.
+    const wander = drift(this.t, 1.3) * (0.07 + Math.min(0.12, spread / 80));
+    this.speed = Math.max(0, this.mean * (1 + wander) + this.level * this.peak);
+    const swing = Math.min(14, 4 + spread * 0.8) * drift(this.t * 0.55, 7.1);
+    this.dir = norm(this.from + swing + this.level * this.veer);
   }
 
-  _gusts(dt, extra) {
-    this.phaseT += dt;
-    if (this.phase === 'idle') {
-      this.env += (0 - this.env) * (1 - Math.exp(-dt / 0.8));
-      this.nextGust -= dt;
-      if (this.nextGust <= 0 && extra >= 2.5) {
-        this.phase = 'attack';
-        this.phaseT = 0;
-        this.attack = rand(0.4, 0.9);
-        this.hold = rand(0.8, 2.6);
-        this.release = rand(1.4, 3);
-        this.peak = extra * rand(0.6, 1);
-        this.veer = rand(-10, 10);
-        this.onGust?.(Math.min(1, this.peak / 12));
-      } else if (this.nextGust <= 0) {
-        this.nextGust = rand(4, 9);
-      }
-    } else if (this.phase === 'attack') {
-      this.env = Math.min(1, this.phaseT / this.attack);
-      if (this.phaseT >= this.attack) { this.phase = 'hold'; this.phaseT = 0; }
+  #gustCycle(dt, spread) {
+    this.clock += dt;
+    const c = this.clock;
+    const next = (phase) => {
+      this.phase = phase;
+      this.clock = 0;
+    };
+    if (this.phase === 'lull') {
+      this.level = 0;
+      if (c < this.lull) return;
+      if (spread < 2) return void (this.lull = c + rand(3, 6));
+      this.build = rand(0.5, 1.1);
+      this.hold = rand(0.8, 2.4);
+      this.fade = rand(1.8, 3.6);
+      this.peak = spread * rand(0.65, 1.05);
+      this.veer = rand(-9, 9);
+      next('build');
+      this.onGust?.(Math.min(1, this.peak / 14), this.build);
+    } else if (this.phase === 'build') {
+      this.level = ease(Math.min(1, c / this.build));
+      if (c >= this.build) next('hold');
     } else if (this.phase === 'hold') {
-      this.env = 1;
-      if (this.phaseT >= this.hold) { this.phase = 'release'; this.phaseT = 0; }
-    } else if (this.phase === 'release') {
-      this.env = Math.max(0, 1 - this.phaseT / this.release);
-      if (this.phaseT >= this.release) {
-        this.phase = 'idle';
-        this.phaseT = 0;
-        // gustier days gust more often
-        const gf = this.mean > 0 ? extra / this.mean : 1;
-        this.nextGust = rand(5, 16) / Math.min(2, 0.6 + gf);
+      this.level = 1 - 0.12 * Math.sin(c * 5) ** 2;
+      if (c >= this.hold) {
+        this.from0 = this.level;
+        next('fade');
+      }
+    } else {
+      this.level = this.from0 * (1 - ease(Math.min(1, c / this.fade)));
+      if (c >= this.fade) {
+        next('lull');
+        this.lull = rand(4, 13) / (0.7 + Math.min(1.3, spread / Math.max(4, this.mean)));
       }
     }
   }

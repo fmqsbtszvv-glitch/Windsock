@@ -1,96 +1,137 @@
-// Haptics for iPhone web apps.
+// Taps from a web app on iPhone.
 //
-// Safari has no vibration API. Since iOS 18, toggling an <input type="checkbox" switch>
-// plays the system "tick" on the Taptic Engine, and that also happens when the
-// switch's label is clicked from code. Each call = one tick, so richer feedback
-// is built from timed sequences of ticks. Android falls back to navigator.vibrate.
+// Safari has no vibration API. The one thing that does tap is Apple's own
+// switch control (<input type="checkbox" switch>, iOS 18 and later). Three
+// ways to use it, all giving the same single light tap:
+//
+//   hold    While a finger rests on the scene, an invisible switch sits under
+//           it. Sliding the switch under the finger makes iOS give a tap the
+//           next time the finger moves even slightly. This is the route that
+//           works on current iOS versions.
+//   click   Older versions also tap when code clicks a switch: any time on iOS
+//           18.0 to 18.3, and for about a second after a touch up to iOS 26.4.
+//           Apple closed this in iOS 26.5. Trying it there does nothing.
+//   native  The toggles in Settings are real switches, so they always tap.
+//
+// Phones with navigator.vibrate (Android) use that instead.
 
-const isIOS =
-  /iP(hone|ad|od)/.test(navigator.userAgent) ||
-  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const STALE = 700; // ms: a tap that could not be delivered by then is dropped
 
-let lastTick = 0;
-const timers = new Set();
+export class Haptics {
+  #queue = [];
+  #holding = false;
+  #right = false;
 
-function tickNow() {
-  const now = performance.now();
-  if (now - lastTick < 28) return; // ticks closer than this blur together
-  lastTick = now;
-  if (!isIOS && navigator.vibrate) {
-    navigator.vibrate(10);
-    return;
+  constructor(layer) {
+    this.layer = layer;
+    this.canVibrate = typeof navigator.vibrate === 'function';
+    const probe = document.createElement('input');
+    this.hasSwitch = 'switch' in probe;
+
+    // the switch under your finger
+    this.pad = this.#makeSwitch();
+    this.pad.className = 'pad';
+    layer.append(this.pad);
+    this.#place(false);
+
+    // the switch that code clicks
+    this.label = document.createElement('label');
+    this.label.className = 'ghost';
+    this.label.ariaHidden = 'true';
+    this.label.append(this.#makeSwitch());
+    document.body.append(this.label);
+
+    layer.addEventListener('pointerdown', () => {
+      this.#holding = true;
+      this.pad.checked = false;
+      this.#place(false);
+    }, true);
+    layer.addEventListener('pointermove', () => this.#holding && this.#deliver(), true);
+    const end = () => {
+      this.#holding = false;
+      requestAnimationFrame(() => {
+        if (this.#holding) return;
+        this.pad.checked = false;
+        this.#place(false);
+      });
+    };
+    layer.addEventListener('pointerup', end, true);
+    layer.addEventListener('pointercancel', end, true);
   }
-  try {
-    const label = document.createElement('label');
-    label.ariaHidden = 'true';
-    label.style.display = 'none';
-    const input = document.createElement('input');
-    input.type = 'checkbox';
-    input.setAttribute('switch', '');
-    label.appendChild(input);
-    document.body.appendChild(label);
-    label.click();
-    label.remove();
-  } catch {
-    /* not supported */
+
+  get holding() {
+    return this.#holding;
   }
-}
 
-function play(offsets) {
-  for (const ms of offsets) {
-    if (ms <= 0) { tickNow(); continue; }
-    const id = setTimeout(() => { timers.delete(id); tickNow(); }, ms);
-    timers.add(id);
+  set enabled(on) {
+    // with the pad off, touches go to the plain layer and nothing ever taps
+    this.pad.style.pointerEvents = on && this.hasSwitch && !this.canVibrate ? 'auto' : 'none';
+    if (!on) this.#queue.length = 0;
   }
-}
 
-export const haptics = {
-  supported: isIOS || 'vibrate' in navigator,
+  #makeSwitch() {
+    const i = document.createElement('input');
+    i.type = 'checkbox';
+    i.setAttribute('switch', '');
+    i.tabIndex = -1;
+    i.ariaHidden = 'true';
+    return i;
+  }
 
-  tap() { play([0]); },
+  // The pad is ten screens wide. Parked one way the finger is on its left
+  // part, parked the other way on its right part. Going from one to the other
+  // is what flips the switch and makes the tap.
+  #place(right) {
+    this.#right = right;
+    this.pad.style.transform = `translateX(${right ? -80 : -10}%)`;
+    this.pad.getBoundingClientRect(); // apply it before Safari looks
+  }
 
-  // A gust builds: ticks speed up and the count grows with strength.
-  gust(strength = 0.5) {
-    const n = 2 + Math.round(strength * 5);
-    const out = [];
-    let t = 0;
-    for (let i = 0; i < n; i++) {
-      out.push(t);
-      t += 140 - (i / n) * 95;
+  #deliver() {
+    const now = performance.now();
+    while (this.#queue.length && now - this.#queue[0] > STALE) this.#queue.shift();
+    if (!this.#queue.length || this.#queue[0] > now) return;
+    this.#queue.shift();
+    this.#place(!this.#right);
+  }
+
+  /** Play taps at these times (ms from now). */
+  play(times) {
+    if (this.canVibrate) {
+      const pattern = [];
+      times.forEach((t, i) => {
+        if (i) pattern.push(Math.max(10, t - times[i - 1] - 12));
+        pattern.push(12);
+      });
+      if (times[0] > 0) setTimeout(() => navigator.vibrate(pattern), times[0]);
+      else navigator.vibrate(pattern);
+      return;
     }
-    play(out);
-  },
+    if (!this.hasSwitch) return;
+    const now = performance.now();
+    this.#queue = [...this.#queue, ...times.map((t) => now + t)].sort((a, b) => a - b).slice(0, 40);
+    for (const t of times) setTimeout(() => !this.#holding && this.label.click(), t);
+  }
 
-  // Facing straight into the wind
-  headwind() { play([0]); },
-
-  // Wind directly at your back
-  tailwind() { play([0, 130]); },
-
-  // Passing N / E / S / W
-  detent() { play([0]); },
-
-  // Thunder: a rolling, uneven rumble that tails off
+  /** Taps that speed up as the gust builds. */
+  gust(strength, build) {
+    const n = 3 + Math.round(strength * 5);
+    const ms = build * 1000 + 250;
+    this.play(Array.from({ length: n }, (_, i) => ms * (1 - (1 - i / (n - 1 || 1)) ** 1.8)));
+  }
+  intoWind() {
+    this.play([0]);
+  }
+  windAtBack() {
+    this.play([0, 160]);
+  }
+  click() {
+    this.play([0]);
+  }
+  /** A crack, then a rumble that thins out. */
   thunder() {
-    const out = [];
-    let t = 0;
-    const n = 9 + Math.floor(Math.random() * 5);
-    for (let i = 0; i < n; i++) {
-      out.push(t);
-      t += 32 + i * i * 2.2 + Math.random() * 30;
-    }
-    play(out);
-  },
-
-  // Short demo for the settings screen
-  demo() {
-    this.gust(0.8);
-    setTimeout(() => this.tailwind(), 1100);
-    setTimeout(() => this.thunder(), 1800);
-  },
-
-  cancel() {
-    for (const id of timers) clearTimeout(id);
-    timers.clear();
-  },
-};
+    const t = [0, 45, 90];
+    for (let at = 190, gap = 60; at < 1500; at += gap, gap *= 1.16) t.push(at + Math.random() * 25);
+    this.play(t);
+  }
+}
